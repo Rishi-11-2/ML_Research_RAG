@@ -79,13 +79,20 @@ def load_hypencoder(
     return model, tokenizer
 
 
+def _effective_query_max_length(tokenizer: Any, query_max_length: int) -> int:
+    model_max = getattr(tokenizer, "model_max_length", None)
+    if isinstance(model_max, int) and 0 < model_max <= 512:
+        return min(query_max_length, model_max)
+    return query_max_length
+
+
 def score_candidates_with_qnet(
     model: HypencoderDualEncoder,
     tokenizer: Any,
     query: str,
     candidate_embeddings: torch.Tensor,
     device: Optional[str] = None,
-    query_max_length: int = 32,
+    query_max_length: int = 128,
 ) -> torch.Tensor:
     """Score candidate embeddings using query-generated q-net.
 
@@ -108,7 +115,7 @@ def score_candidates_with_qnet(
         return_tensors="pt",
         padding=True,
         truncation=True,
-        max_length=query_max_length,
+        max_length=_effective_query_max_length(tokenizer, query_max_length),
     ).to(device)
 
     with torch.no_grad():
@@ -216,6 +223,31 @@ class HypencoderGraphRetriever:
         except Exception as e:
             print(f"[WARN] Error fetching points from Qdrant: {e}", flush=True)
 
+    def _matches_filter(self, payload: Dict[str, Any], filter_meta: Optional[Dict[str, Any]]) -> bool:
+        if not filter_meta:
+            return True
+        for key, expected in filter_meta.items():
+            if expected is None:
+                continue
+            if key == "filename_contains":
+                needle = str(expected).strip().lower()
+                haystack = " ".join(
+                    [
+                        str(payload.get("source") or ""),
+                        str(payload.get("filename") or ""),
+                    ]
+                ).lower()
+                if needle and needle not in haystack:
+                    return False
+                continue
+            actual = payload.get(key)
+            if isinstance(expected, (list, tuple, set)):
+                if actual not in expected:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
     def retrieve(
         self,
         query: str,
@@ -224,6 +256,8 @@ class HypencoderGraphRetriever:
         ncandidates: int = 25,
         max_iter: int = 16,
         random_seed: Optional[int] = None,
+        filter_meta: Optional[Dict[str, Any]] = None,
+        query_max_length: int = 128,
     ) -> List[Dict[str, Any]]:
         """Perform graph-based retrieval using Hypencoder q-net scoring.
 
@@ -234,6 +268,8 @@ class HypencoderGraphRetriever:
             ncandidates: Number of top candidates to expand neighbors from at each step.
             max_iter: Maximum graph traversal expansion iterations.
             random_seed: Optional seed for reproducible entry-point sampling.
+            filter_meta: Optional metadata filter applied to returned candidates.
+            query_max_length: Maximum token length for encoding the query.
 
         Returns:
             List of result dicts matching the call_vector_db interface:
@@ -245,7 +281,7 @@ class HypencoderGraphRetriever:
             return_tensors="pt",
             padding=True,
             truncation=True,
-            max_length=32,
+            max_length=_effective_query_max_length(self.tokenizer, query_max_length),
         ).to(self.device)
 
         with torch.no_grad():
@@ -267,7 +303,8 @@ class HypencoderGraphRetriever:
         candidates = rng.sample(self._all_known_ids, sample_k)
         explored: Set[Any] = set(candidates)
 
-        # Min-heap to maintain top k items: (score, tie_breaker, point_id, payload)
+        # Min-heap to maintain top k items (over-fetch when post-filtering):
+        heap_limit = k * 3 if filter_meta else k
         heap: List[Tuple[float, int, Any, Dict[str, Any]]] = []
         tie_breaker = 0
 
@@ -295,13 +332,15 @@ class HypencoderGraphRetriever:
             # Algorithm 1 first retains only the best nCandidates in the current
             # frontier, then compares that frontier with the current top-k floor.
             best_candidates = scored[:ncandidates]
-            if len(heap) >= k and best_candidates and best_candidates[0][1] < heap[0][0]:
+            if len(heap) >= heap_limit and best_candidates and best_candidates[0][1] < heap[0][0]:
                 break
 
             added_to_heap = False
             for cid, score in best_candidates:
                 payload = self._payload_cache.get(cid, {})
-                if len(heap) < k:
+                if filter_meta and not self._matches_filter(payload, filter_meta):
+                    continue
+                if len(heap) < heap_limit:
                     tie_breaker += 1
                     heapq.heappush(heap, (score, tie_breaker, cid, payload))
                     added_to_heap = True
@@ -321,7 +360,7 @@ class HypencoderGraphRetriever:
                         explored.add(n_id)
                         next_candidates.append(n_id)
 
-            if not added_to_heap:
+            if not added_to_heap and (not filter_meta or len(heap) >= heap_limit):
                 break
             candidates = next_candidates
 
@@ -349,7 +388,7 @@ class HypencoderGraphRetriever:
 
         # Sort descending by score
         results.reverse()
-        return results
+        return results[:k]
 
 
 class HypencoderZillizGraphRetriever(HypencoderGraphRetriever):
@@ -361,13 +400,26 @@ class HypencoderZillizGraphRetriever(HypencoderGraphRetriever):
         # The build job marks a deterministic, corpus-wide seed set so search does
         # not have to sample only from the first page of the collection.
         self.client.load_collection(collection_name=self.collection_name)
-        rows = self.client.query(
-            collection_name=self.collection_name,
-            filter=f"{self.ENTRY_POINT_FIELD} == true",
-            output_fields=["id"],
-            limit=min(max_points, 10_000),
-        )
-        self._all_known_ids = [row["id"] for row in rows if row.get("id") is not None]
+        collected: List[Any] = []
+        offset = 0
+        while len(collected) < max_points:
+            page_limit = min(5_000, max_points - len(collected))
+            rows = self.client.query(
+                collection_name=self.collection_name,
+                filter=f"{self.ENTRY_POINT_FIELD} == true",
+                output_fields=["id"],
+                limit=page_limit,
+                offset=offset,
+            )
+            page_ids = [row["id"] for row in rows if row.get("id") is not None]
+            if not page_ids:
+                break
+            collected.extend(page_ids)
+            if len(page_ids) < page_limit:
+                break
+            offset += len(page_ids)
+
+        self._all_known_ids = collected
         if not self._all_known_ids:
             raise RuntimeError(
                 f"No Zilliz graph entry points found in {self.collection_name!r}; "
@@ -382,7 +434,19 @@ class HypencoderZillizGraphRetriever(HypencoderGraphRetriever):
         rows = self.client.query(
             collection_name=self.collection_name,
             filter=f"id in {json.dumps(ids)}",
-            output_fields=["id", "vector", "text", "source", "_stable_id", "neighbors"],
+            output_fields=[
+                "id",
+                "vector",
+                "text",
+                "source",
+                "filename",
+                "headings",
+                "pages",
+                "parent_chunk_index",
+                "subchunk_index",
+                "_stable_id",
+                "neighbors",
+            ],
             limit=len(ids),
             consistency_level="Strong",
         )

@@ -66,22 +66,24 @@ graph TD
     - Provides a sidebar for triggering manual file ingestion.
 
 ### 2. Orchestration & Memory (`context_manager.py`)
-- **LangGraph:** Uses a state machine to manage the conversation flow.
+- **LangGraph:** Uses a state machine to manage the conversation flow, including **intent routing** (skipping retrieval on greetings or pure formatting follow-ups).
+- **Query Planning:** Rewrites follow-up questions into standalone queries, decomposes complex/comparative questions into sub-queries, generates optional HyDE excerpts, and extracts explicit paper/filename hints.
 - **Smart Memory:**
-    - **Short-term Memory:** Keeps the most recent messages for immediate context.
+    - **Short-term Memory:** Keeps the most recent messages for immediate context using LangGraph's in-memory `MemorySaver`.
     - **Summarization:** Automatically condenses older parts of the conversation using an LLM to maintain long-term context without exceeding token limits.
-- **Token Management:** Dynamically trims prompts and history to fit within the model's context window (default 3000 tokens).
-- **Thread Management:** Assigns unique IDs to conversations for persistent state management.
+- **Token Management:** Dynamically trims conversation history and lower-priority chunks to fit within the token budget (default 6000 tokens) while keeping system instructions and the user query intact.
+- **Thread Management:** Assigns unique IDs to conversations for session state management.
 
-### 3. Core RAG Logic (`RAG.py`)
-- **Retrieval:**
-    - **Embedding:** Defaults to Google's local `google/embeddinggemma-2` model and the `document_chunks_embeddinggemma2` Qdrant collection.
-    - **Vector DB:** Queries **Qdrant** to find the most relevant document chunks.
+### 3. Core RAG Logic (`RAG.py` & `rag_utils.py`)
+- **Hybrid Retrieval:**
+    - **Embedding:** Defaults to Google's local `google/embeddinggemma-2` model (256-dim MRL) and the `document_chunks_embeddinggemma2` Qdrant collection.
+    - **Hybrid + Multi-Query RRF:** Combines dense semantic search with BM25 lexical rescoring (or Qdrant server-side sparse+dense `Prefetch` + `Fusion.RRF` when `QDRANT_SPARSE_VECTOR_NAME` is configured), filters bibliography/reference-list noise, and fuses multi-query/HyDE candidates via Reciprocal Rank Fusion.
+    - **Metadata Filtering & Neighbor Expansion:** Supports `filter_meta` filtering and expands top reranked hits with adjacent `subchunk_index` passages from the same `parent_chunk_index`.
 - **Reranking:**
-    - **Cross-Encoder:** Uses `cross-encoder/ms-marco-MiniLM-L-6-v2` to re-score the initial candidates. This step significantly improves accuracy by analyzing the deep semantic relationship between the query and the documents.
-- **Generation:**
-    - **LLM:** Connects to high-performance models (e.g., via OpenRouter) to generate answers.
-    - **Citation System:** The system prompt enforces strict evidence-based answering, requiring inline citations (e.g., `[1]`) and a reference list of source files.
+    - **Cross-Encoder:** Defaults to `BAAI/bge-reranker-v2-m3` (configurable via `RERANKER_MODEL` and optional `RERANK_MIN_SCORE` threshold) using paper title + section heading + chunk text.
+- **Generation & Citations:**
+    - **LLM:** Connects via Groq (`GROQ_MODEL`, default `openai/gpt-oss-20b`) using structured chat roles and numbered `[1]`, `[2]` context blocks.
+    - **Citation Verification:** Deterministically verifies inline `[n]` citations against retrieved chunks, builds a clean `**Sources:**` list with paper titles/sections/pages, and renders expandable passage cards in `app.py`.
 
 ### 4. Data Ingestion
 - **Automated Pipeline:** A weekly cron job fetches top trending ML papers from ArXiv.
@@ -135,8 +137,12 @@ graph TD
 |-----------|---------|-------------|
 | `retrieve_k` | 50 | Number of initial candidates fetched from Vector DB |
 | `final_k` | 5 | Number of top documents kept after reranking |
-| `token_budget` | 3000 | Maximum tokens allowed in the LLM prompt |
+| `token_budget` | 6000 | Maximum tokens allowed in the LLM prompt |
 | `summary_threshold` | 8 | Number of messages before summarization triggers |
+| `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Cross-encoder reranker model ID |
+| `EMBEDDING_DIM` | `256` | Matryoshka vector dimension for `google/embeddinggemma-2` |
+| `QDRANT_PREFER_GRPC` | `false` | Enable gRPC transport for Qdrant when supported |
+| `QDRANT_SPARSE_VECTOR_NAME` | unset | Optional named sparse vector in Qdrant for server-side hybrid RRF |
 
 ### EmbeddingGemma 2 migration
 
@@ -159,10 +165,10 @@ Precision and recall require relevance labels; vector similarity scores alone ca
 cat > labeled_queries.jsonl <<'EOF'
 {"query":"What is U-Net?","relevant_ids":["exact_stable_chunk_id_1","exact_stable_chunk_id_2"]}
 EOF
-./ML_Research_RAG/bin/python evaluate_retrieval.py labeled_queries.jsonl --only eg2
+./ML_Research_RAG/bin/python evaluate_retrieval.py labeled_queries.jsonl --only eg2 --hybrid --filter-references
 ```
 
-Replace the example IDs with judged relevant chunk IDs. The evaluator reports candidate Recall@50 and Precision@50, reranked Recall@5 and Precision@5, and mean/median/p95 latency split across embedding, Qdrant search, and reranking. It only reads the collections. Since the MiniLM collection was deleted, run with `--only eg2`; comparing both models requires recreating the MiniLM collection. For a meaningful production-quality evaluation, label at least 50 representative questions and pool relevant IDs across both models' top results before scoring.
+Replace the example IDs with judged relevant chunk IDs. The evaluator reports candidate and reranked Precision@k, Recall@k, MRR@k, nDCG@k, Hit Rate@k, and mean/median/p95 latency split across embedding, Qdrant search, and reranking. Pass `--end-to-end` to also run LLM-as-judge evaluation for faithfulness, context relevance, and answer relevance. It only reads the collections. Since the MiniLM collection was deleted, run with `--only eg2`; comparing both models requires recreating the MiniLM collection. For a meaningful production-quality evaluation, label at least 50 representative questions and pool relevant IDs across both models' top results before scoring.
 
 ### Hypencoder benchmark
 
